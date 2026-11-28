@@ -603,7 +603,7 @@ TEST (CompileQueue, AStoppedQueueTakesNothing)
  */
 TEST (CompileQueueDeathTest, DrainingFromTheWorkerDiesRatherThanHanging)
 {
-	GTEST_FLAG_SET (death_test_style, "threadsafe");
+	::testing::GTEST_FLAG (death_test_style) = "threadsafe";
 
 	EXPECT_DEATH (
 		{
@@ -618,7 +618,7 @@ TEST (CompileQueueDeathTest, DrainingFromTheWorkerDiesRatherThanHanging)
 
 TEST (CompileQueueDeathTest, StoppingFromTheWorkerDiesRatherThanHanging)
 {
-	GTEST_FLAG_SET (death_test_style, "threadsafe");
+	::testing::GTEST_FLAG (death_test_style) = "threadsafe";
 
 	EXPECT_DEATH (
 		{
