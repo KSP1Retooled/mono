@@ -32,8 +32,10 @@ jobs:
       - name: Install dependencies
         uses: ./.github/actions/deps
 
-      - name: Install lld
-        run: sudo apt-get install -y --no-install-recommends lld-18
+      # ThinLTO archives through llvm-ar-18, which jammy's clang-18 does not
+      # pull in the way noble's does.
+      - name: Install lld and llvm-ar
+        run: sudo apt-get install -y --no-install-recommends lld-18 llvm-18
 
       - name: Pin the build date to the commit
         run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
