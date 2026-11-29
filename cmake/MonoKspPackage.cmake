@@ -4,12 +4,11 @@
 # with no build tree of its own. `cmake --build build --target package-ksp`.
 #
 # Both layouts are checked against a real install: Linux against ~/KSP, Windows
-# against "Kerbal Space Program - Test 5". etc/mono/config sits beside the
-# per-arch directory on both, rather than under it.
+# against "Kerbal Space Program - Test 5". A Linux player loads MonoBleedingEdge
+# from inside KSP_Data, where a Windows player loads it from the install root.
+# etc/mono/config sits beside the per-arch directory on both.
 #
-# The zip unpacks over the install root with nothing left to move: the managed
-# assemblies carry KSP_x64_Data/Managed (Windows) or KSP_Data/Managed (Linux)
-# with them.
+# The zip unpacks over the install root with nothing left to move.
 
 if(NOT MONO_ENABLE_MCS_BUILD OR NOT MONO_ENABLE_LIBRARIES)
   return()
@@ -27,13 +26,17 @@ endif()
 
 if(MONO_HOST_WINDOWS)
   set(_ksp_platform_tag    "windows")
-  set(_ksp_native_subdir   "MonoBleedingEdge/EmbedRuntime")
+  set(_ksp_mbe_subdir      "MonoBleedingEdge")
+  set(_ksp_native_subdir   "${_ksp_mbe_subdir}/EmbedRuntime")
+  set(_ksp_posix_helper    "MonoPosixHelper.dll")
   set(_ksp_runtime_name    "mono-2.0-bdwgc.dll")
   set(_ksp_native_pal      OFF)
   set(_ksp_managed_subdir  "KSP_x64_Data/Managed")
 else()
   set(_ksp_platform_tag    "linux")
-  set(_ksp_native_subdir   "MonoBleedingEdge/x86_64")
+  set(_ksp_mbe_subdir      "KSP_Data/MonoBleedingEdge")
+  set(_ksp_native_subdir   "${_ksp_mbe_subdir}/x86_64")
+  set(_ksp_posix_helper    "libMonoPosixHelper.so")
   set(_ksp_runtime_name    "libmonobdwgc-2.0.so")
   set(_ksp_native_pal      "${MONO_ENABLE_MONO_NATIVE}")
   set(_ksp_managed_subdir  "KSP_Data/Managed")
@@ -62,7 +65,7 @@ set(_ksp_overrides_pdb "${CMAKE_BINARY_DIR}/mono/mini/mono-overrides.pdb")
 # runtime beside these and its managed half into mscorlib, so both have to come
 # from the profile the runtime is built as.
 set(_ksp_managed_dir "${CMAKE_BINARY_DIR}/mcs/class/lib/unityjit-${MONO_MANAGED_PLATFORM}")
-set(_ksp_config_subdir "MonoBleedingEdge/etc/mono")
+set(_ksp_config_subdir "${_ksp_mbe_subdir}/etc/mono")
 
 get_property(_ksp_managed_targets GLOBAL PROPERTY MONO_MANAGED_PROFILE_TARGETS_unityjit)
 set(_ksp_copy_managed "")
@@ -182,6 +185,12 @@ if(_ksp_native_pal)
        COMMAND "${CMAKE_COMMAND}" -E copy
                "$<TARGET_FILE:mono-native>" "${_ksp_stage}/${_ksp_native_subdir}/libmono-native.so")
 endif()
+# Unity ships a MonoPosixHelper of its own. Leaving it there pairs this tree's
+# System.dll with a stranger's helper, across the P/Invoke surface
+# DeflateStream and Mono.Posix both reach it through.
+list(APPEND _ksp_copy_commands
+     COMMAND "${CMAKE_COMMAND}" -E copy
+             "$<TARGET_FILE:MonoPosixHelper>" "${_ksp_stage}/${_ksp_native_subdir}/${_ksp_posix_helper}")
 # MONO_UNITY_BUILD links LLVM as a static archive, absorbed into the runtime
 # below with nothing left to copy. Off that switch -- the only option on
 # Windows, where it is forced off (MonoOptions.cmake) -- LLVM is a shared
@@ -204,7 +213,7 @@ set(_ksp_debug_commands "")
 if(NOT MONO_HOST_WINDOWS AND CMAKE_OBJCOPY)
   set(_ksp_debug_stage "${CMAKE_BINARY_DIR}/ksp-package-debug")
   set(_ksp_debug_zip "${CMAKE_BINARY_DIR}/mono-llvm-jit-ksp-${_ksp_platform_tag}-debug.zip")
-  set(_ksp_split_libs "${_ksp_runtime_name}")
+  set(_ksp_split_libs "${_ksp_runtime_name}" "${_ksp_posix_helper}")
   if(_ksp_native_pal)
     list(APPEND _ksp_split_libs libmono-native.so)
   endif()
@@ -227,12 +236,7 @@ elseif(NOT MONO_HOST_WINDOWS)
     "inside it")
 endif()
 if(MONO_HOST_WINDOWS)
-  # Unity ships a MonoPosixHelper of its own. Leaving it there pairs this
-  # tree's System.dll with a stranger's helper, across the P/Invoke surface
-  # DeflateStream and Mono.Posix both reach it through.
   list(APPEND _ksp_copy_commands
-       COMMAND "${CMAKE_COMMAND}" -E copy
-               "$<TARGET_FILE:MonoPosixHelper>" "${_ksp_stage}/${_ksp_native_subdir}/MonoPosixHelper.dll"
        COMMAND "${CMAKE_COMMAND}" -E copy
                "$<TARGET_PDB_FILE:MonoPosixHelper>" "${_ksp_stage}/${_ksp_native_subdir}/$<TARGET_PDB_FILE_NAME:MonoPosixHelper>")
 
@@ -282,10 +286,7 @@ add_custom_target(package-ksp
   COMMENT "Packaging ${_ksp_zip}"
   VERBATIM)
 
-add_dependencies(package-ksp ${_ksp_runtime_target} mono-overrides mcs-unityjit)
-if(MONO_HOST_WINDOWS)
-  add_dependencies(package-ksp MonoPosixHelper)
-endif()
+add_dependencies(package-ksp ${_ksp_runtime_target} mono-overrides mcs-unityjit MonoPosixHelper)
 if(_ksp_native_pal)
   add_dependencies(package-ksp mono-native)
 endif()
