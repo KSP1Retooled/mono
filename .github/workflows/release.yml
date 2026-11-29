@@ -88,7 +88,7 @@ jobs:
       - name: The package runs on the baseline
         run: |
           set -o pipefail
-          cd build/ksp-package/MonoBleedingEdge/x86_64
+          cd build/ksp-package/KSP_Data/MonoBleedingEdge/x86_64
           for so in *.so; do
             echo "== $so"
             readelf -d "$so" | grep NEEDED
