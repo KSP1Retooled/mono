@@ -137,6 +137,9 @@
 /* Build SGen's heap-forensics probes, which report where a bad reference came from. */
 #cmakedefine SGEN_HEAP_FORENSICS 1
 
+/* Test-only: force collections inside the thread-start window (threads.c). */
+#cmakedefine MONO_STRESS_THREAD_START 1
+
 /* Disable gc bridge support in SGEN. */
 #cmakedefine DISABLE_SGEN_GC_BRIDGE 1
 

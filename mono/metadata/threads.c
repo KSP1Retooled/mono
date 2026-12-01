@@ -1194,6 +1194,44 @@ typedef struct {
 	MonoCoopSem registered;
 } StartInfo;
 
+#ifdef MONO_STRESS_THREAD_START
+#include <mono/metadata/mono-gc.h>
+
+/*
+ * Test-only (configure with -DMONO_STRESS_THREAD_START=ON). Forces a nursery
+ * and a major collection inside the thread-start handshake, so that bugs which
+ * need a collection to land there reproduce on demand rather than once in
+ * hours of running. Enabled by MONO_STRESS_THREAD_START in the environment or
+ * by setting mono_stress_thread_start from a test. The value is a bit mask of
+ * where the collections are forced:
+ *   1  in the new thread, after it has registered with the GC and before it
+ *      reads anything out of its StartInfo (it is not yet attached to the
+ *      runtime);
+ *   2  in the creating thread, after the new thread exists and before it waits
+ *      for it to register (an ordinary attached thread collecting while the
+ *      new thread reads its StartInfo).
+ */
+extern int mono_stress_thread_start;
+extern gint32 mono_stress_thread_start_collections;
+int mono_stress_thread_start = -1;
+gint32 mono_stress_thread_start_collections;
+
+static void
+stress_thread_start_window (int where)
+{
+	if (mono_stress_thread_start < 0) {
+		const char *env = g_getenv ("MONO_STRESS_THREAD_START");
+		mono_stress_thread_start = env ? atoi (env) : 0;
+	}
+	if (!(mono_stress_thread_start & where))
+		return;
+
+	mono_gc_collect (0);
+	mono_gc_collect (mono_gc_max_generation ());
+	mono_atomic_inc_i32 (&mono_stress_thread_start_collections);
+}
+#endif
+
 static void
 fire_attach_profiler_events (MonoNativeThreadId tid)
 {
@@ -1232,6 +1270,10 @@ start_wrapper_internal (StartInfo *start_info, gsize *stack_ptr)
 	MonoInternalThread *internal;
 	MonoObject *start_delegate;
 	MonoObject *start_delegate_arg;
+
+#ifdef MONO_STRESS_THREAD_START
+	stress_thread_start_window (1);
+#endif
 
 	thread = start_info->thread;
 	internal = thread->internal_thread;
@@ -1539,6 +1581,10 @@ create_thread (MonoThread *thread, MonoInternalThread *internal, MonoObject *sta
 	 * to look up the data believing the thread has
 	 * started
 	 */
+
+#ifdef MONO_STRESS_THREAD_START
+	stress_thread_start_window (2);
+#endif
 
 	mono_coop_sem_wait (&start_info->registered, MONO_SEM_FLAGS_NONE);
 

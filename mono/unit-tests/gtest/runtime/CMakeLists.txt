@@ -163,6 +163,15 @@ set_tests_properties(test-remset-missing PROPERTIES
   ENVIRONMENT "MONO_GC_DEBUG=check-remset-consistency;MONO_PATH=${MONO_MCS_LIBDIR}/build"
   SKIP_REGULAR_EXPRESSION "\\[  SKIPPED \\]")
 
+# Its own binary: the stress cases force two collections per thread start for
+# ten thousand starts, and MONO_GC_PARAMS is read once per process. An
+# evacuation threshold of 100 makes every major collection evacuate, so mature
+# objects such as runtime-created MonoThread wrappers move too. The stress
+# cases only run in a -DMONO_STRESS_THREAD_START=ON build.
+mono_add_unit_test(test-thread-start-gc SOURCES harness.cpp test-thread-start-gc.cpp RUNTIME)
+mono_unit_test_cases(test-thread-start-gc test-thread-start-gc "ThreadStartGC.*"
+                     ENV MONO_GC_PARAMS=evacuation-threshold=100)
+
 # The managed side of the tests that need one.
 if(MONO_ENABLE_MCS_BUILD)
   set(_class_dir "${MONO_MCS_LIBDIR}/${MONO_DEFAULT_PROFILE}")
@@ -202,6 +211,7 @@ if(MONO_ENABLE_MCS_BUILD)
   _mono_test_assembly(race-entry.exe "${CMAKE_CURRENT_SOURCE_DIR}/race-entry.cs")
   _mono_test_assembly(etw.exe "${CMAKE_CURRENT_SOURCE_DIR}/etw.cs")
   _mono_test_assembly(il-analyzer.exe "${CMAKE_CURRENT_SOURCE_DIR}/il-analyzer.cs")
+  _mono_test_assembly(thread-start-gc.exe "${CMAKE_CURRENT_SOURCE_DIR}/thread-start-gc.cs")
   _mono_test_assembly(test-embed.exe "${CMAKE_SOURCE_DIR}/samples/embed/test.cs")
   _mono_test_assembly(test-embed-invoke-cs.exe "${CMAKE_SOURCE_DIR}/samples/embed/invoke.cs")
 
@@ -220,6 +230,7 @@ if(MONO_ENABLE_MCS_BUILD)
     "${CMAKE_CURRENT_BINARY_DIR}/race-entry.exe"
     "${CMAKE_CURRENT_BINARY_DIR}/etw.exe"
     "${CMAKE_CURRENT_BINARY_DIR}/il-analyzer.exe"
+    "${CMAKE_CURRENT_BINARY_DIR}/thread-start-gc.exe"
     "${CMAKE_CURRENT_BINARY_DIR}/test-embed.exe"
     "${CMAKE_CURRENT_BINARY_DIR}/test-embed-invoke-cs.exe")
   mono_tools_runtime_depends(unit-test-assemblies)

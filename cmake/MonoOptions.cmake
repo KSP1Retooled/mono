@@ -61,6 +61,14 @@ option(MONO_SGEN_STRICT_REMSET_CHECK
        "Confirm a pinned target's missing remset across a collection before reporting it"
        OFF)
 
+# Test-only. Lets the runtime force collections inside the thread-start
+# handshake (threads.c), so bugs that need a collection to land there
+# reproduce deterministically. Never ship a runtime built with this on.
+# Enabled at run time by MONO_STRESS_THREAD_START=<mask>.
+option(MONO_STRESS_THREAD_START
+       "Test-only: force collections inside the thread-start window"
+       OFF)
+
 option(MONO_ENABLE_SGEN_HEAP_FORENSICS
        "Enable additional tracing checks for bad heap references and their sources"
        OFF)
