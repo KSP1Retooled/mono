@@ -1,11 +1,20 @@
 /*
  * test-thread-start-gc.cpp: thread start under a moving collector.
  *
- * Starts threads the way applications do (a closure delegate and a start
- * argument) and checks that each one runs its own delegate with its own
- * argument, and that the strong GC-handle count comes back to where it
- * started. With -DMONO_STRESS_THREAD_START=ON, threads.c can force
- * collections inside the thread-start handshake.
+ * create_thread () hands the new thread its MonoThread wrapper, start
+ * delegate and start argument through a malloc'd StartInfo. The new thread
+ * reads them before anything pins the wrapper. If StartInfo held raw object
+ * pointers, a collection in that window left the thread reading a moved
+ * object's forwarding pointer (an access violation in
+ * mono_thread_attach_internal). StartInfo holds GC handles instead.
+ *
+ * Stress: with -DMONO_STRESS_THREAD_START=ON, threads.c forces collections
+ * inside the thread-start handshake. The stress cases must still start every
+ * thread with the right delegate and argument.
+ *
+ * Handles: every start allocates up to three handles, freed by whichever side
+ * drops the last StartInfo reference. The strong-handle count must come back
+ * to where it started.
  */
 
 #include "config.h"
@@ -125,6 +134,32 @@ TEST_F (ThreadStartGC, HandlesComeBackToBaseline)
 
 	size_t after = settled_strong_handle_count (baseline);
 	EXPECT_LE (after, baseline) << "thread starts leaked " << (after - baseline) << " strong GC handles";
+}
+
+TEST_F (ThreadStartGC, StartsUnderForcedCollectionsInTheStartWindow)
+{
+#ifndef MONO_STRESS_THREAD_START
+	GTEST_SKIP () << "configure with -DMONO_STRESS_THREAD_START=ON";
+#else
+	const int count = 10000;
+	/* Warm up first, as HandlesComeBackToBaseline does: the first starts
+	 * create lazily initialised runtime state that holds strong handles of its
+	 * own (8 of them), which is not a leak. */
+	ASSERT_EQ (64, start_threads (64, 8));
+	size_t baseline = settled_strong_handle_count (0);
+	gint32 collections_before = mono_stress_thread_start_collections;
+
+	mono_stress_thread_start = 1;
+	int started = start_threads (count, 8);
+	mono_stress_thread_start = 0;
+
+	EXPECT_EQ (count, started);
+	/* Each worker thread and each starter thread went through the window. */
+	EXPECT_GE (mono_stress_thread_start_collections - collections_before, count);
+
+	size_t after = settled_strong_handle_count (baseline);
+	EXPECT_LE (after, baseline) << "thread starts leaked " << (after - baseline) << " strong GC handles";
+#endif
 }
 
 } // namespace
