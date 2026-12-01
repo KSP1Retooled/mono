@@ -23,6 +23,7 @@
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/InstrTypes.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/Module.h>
 #include <llvm/Support/ErrorHandling.h>
 #include <llvm/Support/ModRef.h>
@@ -216,6 +217,25 @@ mark_card (IRBuilder<> &b, Module &m, const GcBarrierLayout &gc, Value *target)
 	b.SetInsertPoint (marked);
 }
 
+/// Keeps \p value in a register or on the stack until \p b's insert point.
+///
+/// The collector can stop a thread after the barrier stores a reference and
+/// before it marks the card. The collector then does not see the slot. It
+/// keeps the object in place only if it finds the object's address in the
+/// thread's registers or stack. Otherwise the object moves or dies, and the
+/// slot is left pointing into the nursery.
+void
+keep_stored_value (IRBuilder<> &b, Value *value)
+{
+	if (isa<Constant> (value))
+		return;
+
+	Function *fake_use = Intrinsic::getOrInsertDeclaration (b.GetInsertBlock ()->getModule (),
+	                                                        Intrinsic::fake_use);
+
+	b.CreateCall (fake_use, { value });
+}
+
 /// Rewrites one site into the test and the card store it stands for.
 void
 lower_card (CallInst *site, const GcBarrierLayout &gc)
@@ -298,6 +318,9 @@ lower_card (CallInst *site, const GcBarrierLayout &gc)
 	b.SetInsertPoint (card);
 	mark_card (b, m, gc, target);
 	b.CreateBr (done);
+
+	b.SetInsertPoint (done, done->getFirstInsertionPt ());
+	keep_stored_value (b, value);
 }
 
 /// Rewrites one site into the call the collector marks through.
@@ -320,6 +343,7 @@ lower_helper (CallInst *site)
 
 	b.SetCurrentDebugLocation (site->getDebugLoc ());
 	b.CreateCall (helper, { in_address_space (b, site->getArgOperand (0), 0) });
+	keep_stored_value (b, site->getArgOperand (1));
 	site->eraseFromParent ();
 }
 
