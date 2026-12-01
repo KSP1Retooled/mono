@@ -1260,12 +1260,36 @@ extern gint32 mono_stress_thread_start_collections;
 int mono_stress_thread_start = -1;
 gint32 mono_stress_thread_start_collections;
 
+#ifdef HOST_WIN32
+extern volatile gint32 mono_threads_suspend_context_retries;
+extern volatile gint32 mono_threads_suspend_context_failures;
+#ifdef HAVE_SGEN_GC
+extern volatile gint32 sgen_stw_unscanned_sp_out_of_bounds;
+#define STRESS_SP_OUT_OF_BOUNDS sgen_stw_unscanned_sp_out_of_bounds
+#else
+#define STRESS_SP_OUT_OF_BOUNDS 0
+#endif
+
+/* At exit of a stress run, the suspend counters the run produced. */
+static void
+stress_thread_start_report (void)
+{
+	fprintf (stderr, "[stress] start-window collections %d, GetThreadContext retries %d, unreadable-context failures %d, stacks unscanned for SP out of bounds %d\n",
+		 mono_stress_thread_start_collections, mono_threads_suspend_context_retries,
+		 mono_threads_suspend_context_failures, STRESS_SP_OUT_OF_BOUNDS);
+}
+#endif
+
 static void
 stress_thread_start_window (int where)
 {
 	if (mono_stress_thread_start < 0) {
 		const char *env = g_getenv ("MONO_STRESS_THREAD_START");
 		mono_stress_thread_start = env ? atoi (env) : 0;
+#ifdef HOST_WIN32
+		if (mono_stress_thread_start)
+			atexit (stress_thread_start_report);
+#endif
 	}
 	if (!(mono_stress_thread_start & where))
 		return;

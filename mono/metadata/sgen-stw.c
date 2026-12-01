@@ -258,6 +258,28 @@ sgen_is_thread_in_current_stw (SgenThreadInfo *info, int *reason)
 	return TRUE;
 }
 
+/*
+ * A stop-the-world that cannot read a live thread's context cannot run: the
+ * thread would keep going through the collection with its stack unscanned
+ * and come back to moved or freed objects. Terminate with a dump instead.
+ */
+static void
+fail_fast_if_unreadable (SgenThreadInfo *info)
+{
+#ifdef HOST_WIN32
+	if (info->client_info.info.suspend_context_unreadable)
+		mono_threads_suspend_fail_fast_unreadable (info);
+#endif
+}
+
+/*
+ * Suspended threads whose saved stack pointer fell outside their registered
+ * stack and which were therefore not scanned (sgen_client_scan_thread_data
+ * skip reason 4). A counter only: readable from a dump or a test.
+ */
+extern volatile gint32 sgen_stw_unscanned_sp_out_of_bounds;
+volatile gint32 sgen_stw_unscanned_sp_out_of_bounds;
+
 static void
 sgen_unified_suspend_stop_world (void)
 {
@@ -296,6 +318,7 @@ sgen_unified_suspend_stop_world (void)
 				break;
 			case MONO_THREAD_BEGIN_SUSPEND_SKIP:
 				info->client_info.skip = TRUE;
+				fail_fast_if_unreadable (info);
 				break;
 			case MONO_THREAD_BEGIN_SUSPEND_NEXT_PHASE:
 				need_next_phase = TRUE;
@@ -390,6 +413,7 @@ sgen_unified_suspend_stop_world (void)
 				break;
 			case MONO_THREAD_BEGIN_SUSPEND_SKIP:
 				info->client_info.skip = TRUE;
+				fail_fast_if_unreadable (info);
 				break;
 			case MONO_THREAD_BEGIN_SUSPEND_NEXT_PHASE:
 				g_assert_not_reached ();
@@ -432,6 +456,7 @@ sgen_unified_suspend_stop_world (void)
 			 * FIXME We should probably rework and check the valid flag instead.
 			 */
 			info->client_info.stack_start = NULL;
+			mono_atomic_inc_i32 (&sgen_stw_unscanned_sp_out_of_bounds);
 		}
 
 		stopped_ip = (gpointer) (MONO_CONTEXT_GET_IP (&info->client_info.ctx));

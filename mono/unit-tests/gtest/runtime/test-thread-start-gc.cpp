@@ -43,6 +43,13 @@ extern "C" int mono_stress_thread_start;
 extern "C" gint32 mono_stress_thread_start_collections;
 #endif
 
+#ifdef HOST_WIN32
+/* mono-threads-windows.c and sgen-stw.c: suspend counters. */
+extern "C" volatile gint32 mono_threads_suspend_context_retries;
+extern "C" volatile gint32 mono_threads_suspend_context_failures;
+extern "C" volatile gint32 sgen_stw_unscanned_sp_out_of_bounds;
+#endif
+
 namespace {
 
 #define TESTPROG "thread-start-gc.exe"
@@ -159,6 +166,44 @@ TEST_F (ThreadStartGC, StartsUnderForcedCollectionsInTheStartWindow)
 
 	size_t after = settled_strong_handle_count (baseline);
 	EXPECT_LE (after, baseline) << "thread starts leaked " << (after - baseline) << " strong GC handles";
+#endif
+}
+
+/*
+ * The same starts with the collections forced from the creating threads too
+ * (mode 2), so eight attached threads keep stopping the world while the
+ * others create threads. On Windows that is what exposed GetThreadContext
+ * failing on a freshly suspended thread: the stop-the-world then skipped the
+ * thread, which ran on unscanned and later joined a Thread object the
+ * collection had freed.
+ */
+TEST_F (ThreadStartGC, StartsWhileOtherThreadsStopTheWorld)
+{
+#ifndef MONO_STRESS_THREAD_START
+	GTEST_SKIP () << "configure with -DMONO_STRESS_THREAD_START=ON";
+#else
+	const int count = 10000;
+#ifdef HOST_WIN32
+	gint32 retries_before = mono_threads_suspend_context_retries;
+	gint32 failures_before = mono_threads_suspend_context_failures;
+	gint32 oob_before = sgen_stw_unscanned_sp_out_of_bounds;
+#endif
+
+	mono_stress_thread_start = 3;
+	int started = start_threads (count, 8);
+	mono_stress_thread_start = 0;
+
+	EXPECT_EQ (count, started);
+#ifdef HOST_WIN32
+	/* Every unreadable context was recovered by a retry. */
+	EXPECT_EQ (0, mono_threads_suspend_context_failures - failures_before);
+	RecordProperty ("GetThreadContextRetries", (int) (mono_threads_suspend_context_retries - retries_before));
+	RecordProperty ("UnscannedSpOutOfBounds", (int) (sgen_stw_unscanned_sp_out_of_bounds - oob_before));
+	printf ("[stress] GetThreadContext retries %d, failures %d, stacks unscanned for SP out of bounds %d\n",
+		(int) (mono_threads_suspend_context_retries - retries_before),
+		(int) (mono_threads_suspend_context_failures - failures_before),
+		(int) (sgen_stw_unscanned_sp_out_of_bounds - oob_before));
+#endif
 #endif
 }
 
