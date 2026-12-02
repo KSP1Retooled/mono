@@ -259,16 +259,16 @@ sgen_is_thread_in_current_stw (SgenThreadInfo *info, int *reason)
 }
 
 /*
- * A stop-the-world that cannot read a live thread's context cannot run: the
- * thread would keep going through the collection with its stack unscanned
- * and come back to moved or freed objects. Terminate with a dump instead.
+ * A stop-the-world that cannot suspend a live thread cannot run: the thread
+ * would keep going through the collection with its stack unscanned and come
+ * back to moved or freed objects. Terminate with a dump instead.
  */
 static void
-fail_fast_if_unreadable (SgenThreadInfo *info)
+fail_fast_if_suspend_failed (SgenThreadInfo *info)
 {
 #ifdef HOST_WIN32
-	if (info->client_info.info.suspend_context_unreadable)
-		mono_threads_suspend_fail_fast_unreadable (info);
+	if (info->client_info.info.suspend_failed_alive)
+		mono_threads_suspend_fail_fast (info);
 #endif
 }
 
@@ -318,7 +318,7 @@ sgen_unified_suspend_stop_world (void)
 				break;
 			case MONO_THREAD_BEGIN_SUSPEND_SKIP:
 				info->client_info.skip = TRUE;
-				fail_fast_if_unreadable (info);
+				fail_fast_if_suspend_failed (info);
 				break;
 			case MONO_THREAD_BEGIN_SUSPEND_NEXT_PHASE:
 				need_next_phase = TRUE;
@@ -413,7 +413,7 @@ sgen_unified_suspend_stop_world (void)
 				break;
 			case MONO_THREAD_BEGIN_SUSPEND_SKIP:
 				info->client_info.skip = TRUE;
-				fail_fast_if_unreadable (info);
+				fail_fast_if_suspend_failed (info);
 				break;
 			case MONO_THREAD_BEGIN_SUSPEND_NEXT_PHASE:
 				g_assert_not_reached ();
