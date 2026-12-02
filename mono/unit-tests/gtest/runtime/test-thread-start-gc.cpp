@@ -13,8 +13,8 @@
  * thread with the right delegate and argument.
  *
  * Handles: every start allocates up to three handles, freed by whichever side
- * drops the last StartInfo reference. The strong-handle count must come back
- * to where it started.
+ * drops the last StartInfo reference. The strong-handle count, less the
+ * handles threads hold to themselves, must come back to where it started.
  */
 
 #include "config.h"
@@ -32,9 +32,6 @@
 #include <mono/utils/mono-error-internals.h>
 
 #include <gtest/gtest.h>
-
-#include <chrono>
-#include <thread>
 
 #include "harness.hpp"
 
@@ -54,8 +51,13 @@ namespace {
 
 #define TESTPROG "thread-start-gc.exe"
 
-void count_target (gpointer, gpointer user)
+void count_target (gpointer target, gpointer user)
 {
+	/* Every attached thread holds a strong handle to its own InternalThread,
+	 * and the JIT attaches compile threads whenever its queue wants more. No
+	 * StartInfo handle targets an InternalThread. */
+	if (mono_object_class ((MonoObject *) target) == mono_defaults.internal_thread_class)
+		return;
 	++*(size_t *) user;
 }
 
@@ -65,23 +67,6 @@ size_t strong_handle_count ()
 	mono_unity_stop_gc_world ();
 	mono_unity_gc_handles_foreach_get_target (count_target, &count);
 	mono_unity_start_gc_world ();
-	return count;
-}
-
-/*
- * Exited threads release their own handles as they detach, which can trail
- * Thread.Join () by a moment, so give the count a little time to settle.
- */
-size_t settled_strong_handle_count (size_t ceiling)
-{
-	size_t count = 0;
-	for (int i = 0; i < 100; ++i) {
-		mono_gc_collect (mono_gc_max_generation ());
-		count = strong_handle_count ();
-		if (count <= ceiling)
-			break;
-		std::this_thread::sleep_for (std::chrono::milliseconds (20));
-	}
 	return count;
 }
 
@@ -135,11 +120,11 @@ TEST_F (ThreadStartGC, HandlesComeBackToBaseline)
 {
 	/* Warm up: the first starts create lazily initialised runtime state. */
 	ASSERT_EQ (64, start_threads (64, 4));
-	size_t baseline = settled_strong_handle_count (0);
+	size_t baseline = strong_handle_count ();
 
 	ASSERT_EQ (4000, start_threads (4000, 8));
 
-	size_t after = settled_strong_handle_count (baseline);
+	size_t after = strong_handle_count ();
 	EXPECT_LE (after, baseline) << "thread starts leaked " << (after - baseline) << " strong GC handles";
 }
 
@@ -149,11 +134,9 @@ TEST_F (ThreadStartGC, StartsUnderForcedCollectionsInTheStartWindow)
 	GTEST_SKIP () << "configure with -DMONO_STRESS_THREAD_START=ON";
 #else
 	const int count = 10000;
-	/* Warm up first, as HandlesComeBackToBaseline does: the first starts
-	 * create lazily initialised runtime state that holds strong handles of its
-	 * own (8 of them), which is not a leak. */
+	/* Warm up first, as HandlesComeBackToBaseline does. */
 	ASSERT_EQ (64, start_threads (64, 8));
-	size_t baseline = settled_strong_handle_count (0);
+	size_t baseline = strong_handle_count ();
 	gint32 collections_before = mono_stress_thread_start_collections;
 
 	mono_stress_thread_start = 1;
@@ -164,7 +147,7 @@ TEST_F (ThreadStartGC, StartsUnderForcedCollectionsInTheStartWindow)
 	/* Each worker thread and each starter thread went through the window. */
 	EXPECT_GE (mono_stress_thread_start_collections - collections_before, count);
 
-	size_t after = settled_strong_handle_count (baseline);
+	size_t after = strong_handle_count ();
 	EXPECT_LE (after, baseline) << "thread starts leaked " << (after - baseline) << " strong GC handles";
 #endif
 }
