@@ -1182,17 +1182,123 @@ mono_thread_detach_internal (MonoInternalThread *thread)
 	 */
 }
 
+/*
+ * StartInfo lives in malloc'd memory that no collector scans, and it is read
+ * by the new thread before that thread is attached and before anything pins
+ * the MonoThread wrapper (see wrapper_pinning_ref in mono_thread_attach_internal).
+ * A moving collector can relocate the wrapper, the start delegate and its
+ * argument in that window, so a raw MonoObject* kept here goes stale: the new
+ * thread then reads the forwarding pointer SGen left in the old copy's header.
+ *
+ * The managed references are therefore held through strong GC handles, which
+ * the collector updates when the target moves, and are resolved only by the
+ * new thread once it is a registered GC thread, whose stack and registers are
+ * scanned conservatively from then on. The handles are freed exactly once, by
+ * whichever side drops the last reference (start_info_release ()).
+ */
 typedef struct {
 	gint32 ref;
-	MonoThread *thread;
-	MonoObject *start_delegate;
-	MonoObject *start_delegate_arg;
+	MonoGCHandle thread_handle;
+	MonoGCHandle start_delegate_handle;
+	MonoGCHandle start_delegate_arg_handle;
 	MonoThreadStart start_func;
 	gpointer start_func_arg;
 	gboolean force_attach;
 	gboolean failed;
 	MonoCoopSem registered;
 } StartInfo;
+
+static MonoGCHandle
+start_info_handle_new (MonoObject *obj)
+{
+	return obj ? mono_gchandle_new_internal (obj, FALSE) : NULL;
+}
+
+static MonoObject *
+start_info_handle_target (MonoGCHandle handle)
+{
+	return handle ? mono_gchandle_get_target_internal (handle) : NULL;
+}
+
+/* Drops one reference; the last one frees the handles and the StartInfo. */
+static void
+start_info_release (StartInfo *start_info)
+{
+	if (mono_atomic_dec_i32 (&start_info->ref) != 0)
+		return;
+
+	if (start_info->thread_handle)
+		mono_gchandle_free_internal (start_info->thread_handle);
+	if (start_info->start_delegate_handle)
+		mono_gchandle_free_internal (start_info->start_delegate_handle);
+	if (start_info->start_delegate_arg_handle)
+		mono_gchandle_free_internal (start_info->start_delegate_arg_handle);
+
+	mono_coop_sem_destroy (&start_info->registered);
+	g_free (start_info);
+}
+
+#ifdef MONO_STRESS_THREAD_START
+#include <mono/metadata/mono-gc.h>
+
+/*
+ * Test-only (configure with -DMONO_STRESS_THREAD_START=ON). Forces a nursery
+ * and a major collection inside the thread-start handshake, so that bugs which
+ * need a collection to land there reproduce on demand rather than once in
+ * hours of running. Enabled by MONO_STRESS_THREAD_START in the environment or
+ * by setting mono_stress_thread_start from a test. The value is a bit mask of
+ * where the collections are forced:
+ *   1  in the new thread, after it has registered with the GC and before it
+ *      reads anything out of its StartInfo (it is not yet attached to the
+ *      runtime);
+ *   2  in the creating thread, after the new thread exists and before it waits
+ *      for it to register (an ordinary attached thread collecting while the
+ *      new thread reads its StartInfo).
+ */
+extern int mono_stress_thread_start;
+extern gint32 mono_stress_thread_start_collections;
+int mono_stress_thread_start = -1;
+gint32 mono_stress_thread_start_collections;
+
+#ifdef HOST_WIN32
+extern volatile gint32 mono_threads_suspend_context_retries;
+extern volatile gint32 mono_threads_suspend_context_failures;
+#ifdef HAVE_SGEN_GC
+extern volatile gint32 sgen_stw_unscanned_sp_out_of_bounds;
+#define STRESS_SP_OUT_OF_BOUNDS sgen_stw_unscanned_sp_out_of_bounds
+#else
+#define STRESS_SP_OUT_OF_BOUNDS 0
+#endif
+
+/* At exit of a stress run, the suspend counters the run produced. */
+static void
+stress_thread_start_report (void)
+{
+	fprintf (stderr, "[stress] start-window collections %d, GetThreadContext retries %d, unreadable-context failures %d, stacks unscanned for SP out of bounds %d\n",
+		 mono_stress_thread_start_collections, mono_threads_suspend_context_retries,
+		 mono_threads_suspend_context_failures, STRESS_SP_OUT_OF_BOUNDS);
+}
+#endif
+
+static void
+stress_thread_start_window (int where)
+{
+	if (mono_stress_thread_start < 0) {
+		const char *env = g_getenv ("MONO_STRESS_THREAD_START");
+		mono_stress_thread_start = env ? atoi (env) : 0;
+#ifdef HOST_WIN32
+		if (mono_stress_thread_start)
+			atexit (stress_thread_start_report);
+#endif
+	}
+	if (!(mono_stress_thread_start & where))
+		return;
+
+	mono_gc_collect (0);
+	mono_gc_collect (mono_gc_max_generation ());
+	mono_atomic_inc_i32 (&mono_stress_thread_start_collections);
+}
+#endif
 
 static void
 fire_attach_profiler_events (MonoNativeThreadId tid)
@@ -1224,16 +1330,24 @@ start_wrapper_internal (StartInfo *start_info, gsize *stack_ptr)
 	MonoThreadStart start_func;
 	void *start_func_arg;
 	gsize tid;
-	/* 
-	 * We don't create a local to hold start_info->thread, so hopefully it won't get pinned during a
-	 * GC stack walk.
-	 */
 	MonoThread *thread;
 	MonoInternalThread *internal;
 	MonoObject *start_delegate;
 	MonoObject *start_delegate_arg;
 
-	thread = start_info->thread;
+#ifdef MONO_STRESS_THREAD_START
+	stress_thread_start_window (1);
+#endif
+
+	/*
+	 * This thread is registered with the GC (start_wrapper () called
+	 * mono_thread_info_attach ()), so from here on a reference held in a
+	 * local is found by the conservative stack scan and pinned. The handle
+	 * gives the wrapper's current address, wherever the collector has moved
+	 * it since create_thread () stored it.
+	 */
+	thread = (MonoThread *) start_info_handle_target (start_info->thread_handle);
+	g_assert (thread);
 	internal = thread->internal_thread;
 
 	THREAD_DEBUG (g_message ("%s: (%" G_GSIZE_FORMAT ") Start wrapper", __func__, mono_native_thread_id_get ()));
@@ -1243,10 +1357,7 @@ start_wrapper_internal (StartInfo *start_info, gsize *stack_ptr)
 
 		mono_coop_sem_post (&start_info->registered);
 
-		if (mono_atomic_dec_i32 (&start_info->ref) == 0) {
-			mono_coop_sem_destroy (&start_info->registered);
-			g_free (start_info);
-		}
+		start_info_release (start_info);
 
 		return 0;
 	}
@@ -1255,8 +1366,8 @@ start_wrapper_internal (StartInfo *start_info, gsize *stack_ptr)
 
 	tid = internal->tid;
 
-	start_delegate = start_info->start_delegate;
-	start_delegate_arg = start_info->start_delegate_arg;
+	start_delegate = start_info_handle_target (start_info->start_delegate_handle);
+	start_delegate_arg = start_info_handle_target (start_info->start_delegate_arg_handle);
 	start_func = start_info->start_func;
 	start_func_arg = start_info->start_func_arg;
 
@@ -1278,10 +1389,7 @@ start_wrapper_internal (StartInfo *start_info, gsize *stack_ptr)
 	/* Let the thread that called Start() know we're ready */
 	mono_coop_sem_post (&start_info->registered);
 
-	if (mono_atomic_dec_i32 (&start_info->ref) == 0) {
-		mono_coop_sem_destroy (&start_info->registered);
-		g_free (start_info);
-	}
+	start_info_release (start_info);
 
 	/* start_info is not valid anymore */
 	start_info = NULL;
@@ -1498,9 +1606,10 @@ create_thread (MonoThread *thread, MonoInternalThread *internal, MonoObject *sta
 
 	start_info = g_new0 (StartInfo, 1);
 	start_info->ref = 2;
-	start_info->thread = thread;
-	start_info->start_delegate = start_delegate;
-	start_info->start_delegate_arg = thread->start_obj;
+	/* Handles, not raw pointers: see the comment on StartInfo. */
+	start_info->thread_handle = start_info_handle_new ((MonoObject *) thread);
+	start_info->start_delegate_handle = start_info_handle_new (start_delegate);
+	start_info->start_delegate_arg_handle = start_info_handle_new (thread->start_obj);
 	start_info->start_func = start_func;
 	start_info->start_func_arg = start_func_arg;
 	start_info->force_attach = flags & MONO_THREAD_CREATE_FLAGS_FORCE_CREATE;
@@ -1524,7 +1633,7 @@ create_thread (MonoThread *thread, MonoInternalThread *internal, MonoObject *sta
 		mono_error_set_execution_engine (error, "Couldn't create thread. Error 0x%x", mono_w32error_get_last());
 #endif
 		/* ref is not going to be decremented in start_wrapper_internal */
-		mono_atomic_dec_i32 (&start_info->ref);
+		start_info_release (start_info);
 		ret = FALSE;
 		goto done;
 	}
@@ -1540,6 +1649,10 @@ create_thread (MonoThread *thread, MonoInternalThread *internal, MonoObject *sta
 	 * started
 	 */
 
+#ifdef MONO_STRESS_THREAD_START
+	stress_thread_start_window (2);
+#endif
+
 	mono_coop_sem_wait (&start_info->registered, MONO_SEM_FLAGS_NONE);
 
 	THREAD_DEBUG (g_message ("%s: (%" G_GSIZE_FORMAT ") Done launching thread %p (%" G_GSIZE_FORMAT ")", __func__, mono_native_thread_id_get (), internal, (gsize)internal->tid));
@@ -1547,10 +1660,7 @@ create_thread (MonoThread *thread, MonoInternalThread *internal, MonoObject *sta
 	ret = !start_info->failed;
 
 done:
-	if (mono_atomic_dec_i32 (&start_info->ref) == 0) {
-		mono_coop_sem_destroy (&start_info->registered);
-		g_free (start_info);
-	}
+	start_info_release (start_info);
 
 	return ret;
 }

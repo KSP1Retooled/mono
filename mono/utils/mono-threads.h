@@ -241,6 +241,11 @@ typedef struct _MonoThreadInfo {
 
 	gboolean suspend_can_continue;
 
+	/* Windows: set when the last async suspend failed on this thread while
+	 * it was still alive, because SuspendThread failed or its context could
+	 * not be read. Only a stop-the-world treats that as fatal. */
+	gboolean suspend_failed_alive;
+
 	/* This memory pool is used by coop GC to save stack data roots between GC unsafe regions */
 	GByteArray *stackdata;
 
@@ -642,6 +647,12 @@ Some targets, such as posix, verify suspend results assynchronously. Suspend res
 available (in a non blocking way) after mono_threads_wait_pending_operations completes.
 */
 gboolean mono_threads_suspend_check_suspend_result (THREAD_INFO_TYPE *info);
+
+#ifdef HOST_WIN32
+/* Terminates the process for a stop-the-world that could not suspend a live
+ * thread (suspend_failed_alive). Takes no locks and does no I/O. */
+G_EXTERN_C void mono_threads_suspend_fail_fast (THREAD_INFO_TYPE *info) G_GNUC_NORETURN;
+#endif
 
 /*
 This begins async resume. This function must do the following:

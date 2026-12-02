@@ -19,6 +19,7 @@
 #include <mono/utils/mono-os-wait.h>
 #include <mono/utils/mono-context.h>
 #include <mono/utils/w32subset.h>
+#include <mono/utils/atomic.h>
 #include <limits.h>
 
 enum Win32APCInfo {
@@ -176,6 +177,74 @@ mono_threads_suspend_init (void)
 {
 }
 
+/* How often GetThreadContext is retried while the thread stays suspended, and in all. */
+#define SUSPEND_CONTEXT_RETRIES_SUSPENDED 4
+#define SUSPEND_CONTEXT_RETRIES 64
+
+/*
+ * GetThreadContext retries, and suspends abandoned because a thread's
+ * context could not be read at all (retries exhausted). Counters only; they
+ * can be read from a dump or by a test.
+ */
+extern volatile gint32 mono_threads_suspend_context_retries;
+extern volatile gint32 mono_threads_suspend_context_failures;
+volatile gint32 mono_threads_suspend_context_retries;
+volatile gint32 mono_threads_suspend_context_failures;
+
+/* The live thread a suspend last failed on, for the fail-fast dump: its id,
+ * the Win32 error, and the GetThreadContext retries made before the failure. */
+extern volatile DWORD mono_threads_suspend_failed_tid, mono_threads_suspend_failed_error;
+extern volatile gint32 mono_threads_suspend_failed_attempts;
+volatile DWORD mono_threads_suspend_failed_tid, mono_threads_suspend_failed_error;
+volatile gint32 mono_threads_suspend_failed_attempts;
+
+#define MONO_FAIL_FAST_SUSPEND_FAILED 0xE0F5C7C1
+
+/* How long a thread whose suspend failed gets to finish exiting before it
+ * counts as alive. A thread that is being terminated keeps its handle
+ * unsignalled until the kernel has torn it down. */
+#define SUSPEND_FAILED_EXIT_WAIT_MS 50
+
+void
+mono_threads_suspend_fail_fast (MonoThreadInfo *info)
+{
+	/* The world is partly stopped: a stopped thread can hold the CRT heap
+	 * or stdio locks, so no g_error, printf or malloc. The globals above
+	 * name the thread; RaiseFailFastException goes straight to WER and an
+	 * attached debugger (ProcDump -e), which write the dump. */
+	EXCEPTION_RECORD record;
+	memset (&record, 0, sizeof (record));
+	record.ExceptionCode = MONO_FAIL_FAST_SUSPEND_FAILED;
+	record.ExceptionFlags = EXCEPTION_NONCONTINUABLE;
+	record.NumberParameters = 3;
+	record.ExceptionInformation [0] = (ULONG_PTR) mono_threads_suspend_failed_tid;
+	record.ExceptionInformation [1] = (ULONG_PTR) mono_threads_suspend_failed_error;
+	record.ExceptionInformation [2] = (ULONG_PTR) mono_threads_suspend_failed_attempts;
+	RaiseFailFastException (&record, NULL, FAIL_FAST_GENERATE_EXCEPTION_ADDRESS);
+	for (;;)
+		TerminateProcess (GetCurrentProcess (), MONO_FAIL_FAST_SUSPEND_FAILED);
+}
+
+/*
+ * Sets info->suspend_failed_alive if the thread a suspend just failed on is
+ * still alive, and records it for the dump. Call it with the thread running:
+ * a thread held suspended never finishes exiting.
+ */
+static void
+note_suspend_failure (MonoThreadInfo *info, HANDLE handle, DWORD id, DWORD error, int attempts)
+{
+	/* No logging: other threads are stopped and may hold the CRT heap or
+	 * stdio locks. WAIT_FAILED says nothing about the thread, so only a
+	 * timeout counts as alive. */
+	if (WaitForSingleObject (handle, SUSPEND_FAILED_EXIT_WAIT_MS) != WAIT_TIMEOUT)
+		return;
+
+	mono_threads_suspend_failed_tid = id;
+	mono_threads_suspend_failed_error = error;
+	mono_threads_suspend_failed_attempts = attempts;
+	info->suspend_failed_alive = TRUE;
+}
+
 gboolean
 mono_threads_suspend_begin_async_suspend (MonoThreadInfo *info, gboolean interrupt_kernel)
 {
@@ -186,9 +255,12 @@ mono_threads_suspend_begin_async_suspend (MonoThreadInfo *info, gboolean interru
 	handle = info->native_handle;
 	g_assert (handle);
 
+	info->suspend_failed_alive = FALSE;
+
 	result = SuspendThread (handle);
 	THREADS_SUSPEND_DEBUG ("SUSPEND %p -> %u\n", GUINT_TO_POINTER (id), result);
 	if (result == (DWORD)-1) {
+		DWORD error = GetLastError ();
 		if (!mono_threads_transition_abort_async_suspend (info)) {
 			/* We raced with self suspend and lost so suspend can continue. */
 			g_assert (mono_threads_is_hybrid_suspension_enabled ());
@@ -196,7 +268,8 @@ mono_threads_suspend_begin_async_suspend (MonoThreadInfo *info, gboolean interru
 			THREADS_SUSPEND_DEBUG ("\tlost race with self suspend %p\n", mono_thread_info_get_tid (info));
 			return TRUE;
 		}
-		THREADS_SUSPEND_DEBUG ("SUSPEND FAILED, id=%p, err=%u\n", GUINT_TO_POINTER (id), GetLastError ());
+		note_suspend_failure (info, handle, id, error, 0);
+		THREADS_SUSPEND_DEBUG ("SUSPEND FAILED, id=%p, err=%u\n", GUINT_TO_POINTER (id), error);
 		return FALSE;
 	}
 
@@ -218,9 +291,66 @@ mono_threads_suspend_begin_async_suspend (MonoThreadInfo *info, gboolean interru
 	PCONTEXT context = &context_buffer;
 	context->ContextFlags = CONTEXT_INTEGER | CONTEXT_FLOATING_POINT | CONTEXT_CONTROL;
 #endif
-	if (!GetThreadContext (handle, context)) {
+	/*
+	 * GetThreadContext can fail on a live thread that SuspendThread has just
+	 * stopped. Observed: ERROR_GEN_FAILURE (31), transiently, on long-lived
+	 * threads under heavy thread creation and frequent stop-the-worlds (the
+	 * kernel's reason is not documented). That is not a dead thread. Failing here
+	 * makes the stop-the-world mark the thread `skip`, and a skipped thread
+	 * keeps running through the collection with its stack and registers
+	 * unscanned: nothing pins the objects only it references, the nursery
+	 * collection moves or frees them, and the thread goes on with stale
+	 * pointers (SGen's forwarding header, or zeroed memory). Retry instead:
+	 * first while the thread stays suspended, then by letting it run out of
+	 * that state and suspending it again. A thread that has exited is given up
+	 * on. A live thread that cannot be suspended, or whose context stays
+	 * unreadable, is flagged (suspend_failed_alive), and a stop-the-world,
+	 * which cannot run without scanning it, fails fast.
+	 */
+	gboolean have_context = GetThreadContext (handle, context);
+	int attempt;
+	for (attempt = 0; !have_context && attempt < SUSPEND_CONTEXT_RETRIES; ++attempt) {
+		mono_atomic_inc_i32 (&mono_threads_suspend_context_retries);
+		if (attempt >= SUSPEND_CONTEXT_RETRIES_SUSPENDED) {
+			/* Another suspender (a debugger, a profiler) can hold a count of
+			 * its own, so only a failed call is wrong here. */
+			result = ResumeThread (handle);
+			g_assert (result != (DWORD)-1);
+		}
+		if (attempt < SUSPEND_CONTEXT_RETRIES_SUSPENDED)
+			SwitchToThread ();
+		else
+			Sleep (attempt < SUSPEND_CONTEXT_RETRIES_SUSPENDED + 8 ? 0 : 1);
+		if (attempt >= SUSPEND_CONTEXT_RETRIES_SUSPENDED) {
+			result = SuspendThread (handle);
+			if (result == (DWORD)-1) {
+				/* Not suspended any more, so there is nothing to resume below. */
+				DWORD error = GetLastError ();
+				if (!mono_threads_transition_abort_async_suspend (info)) {
+					g_assert (mono_threads_is_hybrid_suspension_enabled ());
+					info->suspend_can_continue = TRUE;
+					return TRUE;
+				}
+				note_suspend_failure (info, handle, id, error, attempt + 1);
+				THREADS_SUSPEND_DEBUG ("SUSPEND FAILED (re-suspend), id=%p, err=%u\n", GUINT_TO_POINTER (id), error);
+				return FALSE;
+			}
+		}
+		/* In/out: GetThreadContext may have rewritten it. */
+#if !(defined(MONO_HAVE_SIMD_REG_AVX) && HAVE_API_SUPPORT_WIN32_CONTEXT_XSTATE)
+		context->ContextFlags = CONTEXT_INTEGER | CONTEXT_FLOATING_POINT | CONTEXT_CONTROL;
+#endif
+		have_context = GetThreadContext (handle, context);
+	}
+	if (!have_context) {
+		DWORD error = GetLastError ();
+		mono_atomic_inc_i32 (&mono_threads_suspend_context_failures);
 		result = ResumeThread (handle);
-		g_assert (result == 1);
+		g_assert (result != (DWORD)-1);
+		/* Only a stop-the-world fails fast on the flag. Other callers (a
+		 * thread dump, an abort, the debugger's synchronous suspend) see a
+		 * suspend that did not happen. */
+		note_suspend_failure (info, handle, id, error, attempt);
 		if (!mono_threads_transition_abort_async_suspend (info)) {
 			/* We raced with self suspend and lost so suspend can continue. */
 			g_assert (mono_threads_is_hybrid_suspension_enabled ());

@@ -640,8 +640,10 @@ sgen_dbg_check_stack_pins (void)
 		char **start = (char**)info->client_info.stack_start;
 		char **end = (char**)info->client_info.info.stack_end;
 
-		if (info->client_info.skip) {
-			SGEN_LOG (0, "[stackpin] thread %p skipped, stack %p-%p", info, (void*)start, (void*)end);
+		/* A thread the stop-the-world did not suspend has no stack_start (NULL),
+		 * and scanning from there would walk from address zero. */
+		if (info->client_info.skip || !start) {
+			SGEN_LOG (0, "[stackpin] thread %p not scanned (skip %d), stack %p-%p", info, info->client_info.skip, (void*)start, (void*)end);
 			continue;
 		}
 
