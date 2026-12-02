@@ -520,6 +520,11 @@ mono_runtime_suite(sgen-wbarrier-mod-union LABEL sgen GC sgen TESTS sgen-wbarrie
                    RUNTIME_ARGS "--gc=sgen --gc-debug=mod-union-consistency-check --gc-params=major=marksweep-conc,minor=simple"
                    TIMEOUT 900 PROCESSORS 4)
 
+_mono_exe_list(_wbarrier_suspend ${MONO_TESTS_WBARRIER_SUSPEND_SRC})
+mono_runtime_suite(sgen-wbarrier-suspend LABEL sgen GC sgen TESTS ${_wbarrier_suspend}
+                   ENV "MONO_ENV_OPTIONS=--llvm-opt=-mono-tier0-filter=0"
+                   TIMEOUT 300 PROCESSORS 4)
+
 # One-off suites. These are not test-runner corpora: each is a single program
 # whose exit code or output is the result.
 # NATIVE is for the ones that do not run managed code on the runtime being

@@ -14,6 +14,7 @@
 #include "passes/builtins.hpp"
 #include "passes/gc-barrier.hpp"
 
+#include <llvm/Analysis/PostDominators.h>
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
@@ -268,6 +269,49 @@ TEST (GcBarrierTest, TheStoreSurvivesEveryLowering)
 		}
 
 		EXPECT_TRUE (found) << m.text ();
+	}
+}
+
+// The collector can stop a thread after the barrier stores the reference and
+// before it marks the card. The collector then pins the object only if the
+// thread still holds its address.
+TEST (GcBarrierTest, EveryLoweringKeepsTheValueLivePastTheMark)
+{
+	for (const GcBarrierLayout &layout :
+	     { GcBarrierLayout (), value_decides_layout (), concurrent_layout () }) {
+		BarrierModule m (layout);
+
+		m.lower ();
+
+		ASSERT_FALSE (verifyModule (*m.module, &errs ()));
+
+		IntrinsicInst *fake_use = nullptr;
+		SmallVector<Instruction *, 2> marks;
+
+		for (Instruction &in : instructions (*m.caller)) {
+			if (auto *intrinsic = dyn_cast<IntrinsicInst> (&in);
+			    intrinsic && intrinsic->getIntrinsicID () == Intrinsic::fake_use) {
+				EXPECT_EQ (fake_use, nullptr) << m.text ();
+				fake_use = intrinsic;
+			} else if (auto *store = dyn_cast<StoreInst> (&in);
+			           store && store->getValueOperand ()->getType ()->isIntegerTy (8)) {
+				marks.push_back (store);
+			} else if (auto *call = dyn_cast<CallInst> (&in);
+			           call && call->getCalledFunction () &&
+			           call->getCalledFunction ()->getName () ==
+			                   "mono_gc_wbarrier_generic_nostore_internal") {
+				marks.push_back (call);
+			}
+		}
+
+		ASSERT_NE (fake_use, nullptr) << m.text ();
+		EXPECT_EQ (fake_use->getArgOperand (0), m.caller->getArg (1));
+		ASSERT_FALSE (marks.empty ()) << m.text ();
+
+		PostDominatorTree pdt (*m.caller);
+
+		for (Instruction *mark : marks)
+			EXPECT_TRUE (pdt.dominates (fake_use, mark)) << m.text ();
 	}
 }
 

@@ -1159,6 +1159,10 @@ set(MONO_TESTS_ELIMINATE_DELEGATE_SRC
   eliminate-delegate.cs
 )
 
+set(MONO_TESTS_WBARRIER_SUSPEND_SRC
+  wbarrier-suspend.cs
+)
+
 # System.Enum's operations over each underlying type, on the default and with
 # the eliminations off. Every value it asserts holds in both.
 set(MONO_TESTS_ELIMINATE_ENUM_SRC

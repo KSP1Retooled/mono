@@ -115,6 +115,62 @@ done:
 	EXPECT_EQ (result.callee_tail_kind (), CallInst::TCK_None);
 }
 
+TEST (KeepAliveTailCallsTest, KeepsTailWhenNoMarkerFollows)
+{
+	TailCallPassRun result (R"(
+define i32 @caller(ptr %pinned, i1 %c) {
+entry:
+  br i1 %c, label %call, label %store
+call:
+  %r = tail call i32 @callee()
+  br label %done
+store:
+  call void (...) @llvm.fake.use(ptr %pinned)
+  br label %done
+done:
+  %v = phi i32 [ %r, %call ], [ 0, %store ]
+  ret i32 %v
+}
+)");
+
+	EXPECT_FALSE (result.changed);
+	EXPECT_EQ (result.callee_tail_kind (), CallInst::TCK_Tail);
+}
+
+TEST (KeepAliveTailCallsTest, KeepsTailBehindAMarker)
+{
+	TailCallPassRun result (R"(
+define i32 @caller(ptr %pinned) {
+entry:
+  call void (...) @llvm.fake.use(ptr %pinned)
+  %r = tail call i32 @callee()
+  ret i32 %r
+}
+)");
+
+	EXPECT_FALSE (result.changed);
+	EXPECT_EQ (result.callee_tail_kind (), CallInst::TCK_Tail);
+}
+
+TEST (KeepAliveTailCallsTest, ClearsTailWhenALoopReachesTheMarker)
+{
+	TailCallPassRun result (R"(
+define i32 @caller(ptr %pinned, i1 %c) {
+entry:
+  br label %loop
+loop:
+  %r = tail call i32 @callee()
+  br i1 %c, label %loop, label %done
+done:
+  call void (...) @llvm.fake.use(ptr %pinned)
+  ret i32 %r
+}
+)");
+
+	EXPECT_TRUE (result.changed);
+	EXPECT_EQ (result.callee_tail_kind (), CallInst::TCK_None);
+}
+
 TEST (KeepAliveTailCallsTest, KeepsMustTail)
 {
 	TailCallPassRun result (R"(
